@@ -1,0 +1,30 @@
+{
+  "name": "evmeasy",
+  "version": "1.0.0",
+  "description": "As of 2021.02.15 RFI contracts are now issued under GNU GPLv3 license! Have fun :)",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TerexitariusStomp/evmeasy.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/TerexitariusStomp/evmeasy/issues"
+  },
+  "homepage": "https://github.com/TerexitariusStomp/evmeasy#readme",
+  "devDependencies": {
+    "@nomicfoundation/hardhat-ethers": "^4.0.3",
+    "ethers": "^6.16.0",
+    "hardhat": "^3.0.17"
+  },
+  "dependencies": {
+    "@layerzerolabs/solidity-examples": "^1.1.0",
+    "@openzeppelin/contracts": "^4.9.6"
+  },
+  "type": "module"
+}

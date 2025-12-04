@@ -2,12 +2,11 @@
 pragma solidity ^0.8.20;
 
 import "@layerzerolabs/solidity-examples/contracts/token/oft/v2/OFTV2.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 
 /// @title EASY Omnichain Reflective Token
 /// @notice LayerZero OFT with a 2% transfer fee that is redistributed to holders.
-contract EASY is OFTV2, Ownable, ReentrancyGuard {
+contract EASY is OFTV2, ReentrancyGuard {
     uint256 public constant MAX_SUPPLY = 21_000_000 * 10**6;
     uint16 public constant TRANSFER_FEE_BPS = 200; // 2%
     uint16 private constant BPS_DENOMINATOR = 10_000;
