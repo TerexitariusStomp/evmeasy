@@ -1,247 +1,174 @@
-/*
- * Copyright © 2020 reflect.finance. ALL RIGHTS RESERVED.
- */
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
 
-pragma solidity ^0.6.2;
+import "@layerzerolabs/solidity-examples/contracts/token/oft/v2/OFTV2.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 
-import "openzeppelin-solidity/contracts/GSN/Context.sol";
-import "openzeppelin-solidity/contracts/token/ERC20/IERC20.sol";
-import "openzeppelin-solidity/contracts/math/SafeMath.sol";
-import "openzeppelin-solidity/contracts/utils/Address.sol";
-import "openzeppelin-solidity/contracts/access/Ownable.sol";
+/// @title EASY Omnichain Reflective Token
+/// @notice LayerZero OFT with a 2% transfer fee that is redistributed to holders.
+contract EASY is OFTV2, Ownable, ReentrancyGuard {
+    uint256 public constant MAX_SUPPLY = 21_000_000 * 10**6;
+    uint16 public constant TRANSFER_FEE_BPS = 200; // 2%
+    uint16 private constant BPS_DENOMINATOR = 10_000;
+    uint256 private constant ACC_REWARD_PRECISION = 1e24;
 
-contract REFLECT is Context, IERC20, Ownable {
-    using SafeMath for uint256;
-    using Address for address;
+    mapping(address => bool) public isFeeExempt;
+    mapping(address => bool) public isRewardExempt;
+    mapping(address => uint256) private rewardDebt;
+    mapping(address => uint256) private pendingRewards;
+    address[] private rewardExemptList;
 
-    mapping (address => uint256) private _rOwned;
-    mapping (address => uint256) private _tOwned;
-    mapping (address => mapping (address => uint256)) private _allowances;
+    uint256 public rewardPerTokenStored;
+    uint256 public totalFeesIndexed;
 
-    mapping (address => bool) private _isExcluded;
-    address[] private _excluded;
-   
-    uint256 private constant MAX = ~uint256(0);
-    uint256 private constant _tTotal = 10 * 10**6 * 10**9;
-    uint256 private _rTotal = (MAX - (MAX % _tTotal));
-    uint256 private _tFeeTotal;
+    event RewardsClaimed(address indexed account, address indexed to, uint256 amount);
+    event FeesIndexed(uint256 feeAmount, uint256 rewardPerTokenStored);
+    event FeeExemptionUpdated(address indexed account, bool isExempt);
+    event RewardExemptionUpdated(address indexed account, bool isExempt);
 
-    string private _name = 'reflect.finance';
-    string private _symbol = 'RFI';
-    uint8 private _decimals = 9;
-
-    constructor () public {
-        _rOwned[_msgSender()] = _rTotal;
-        emit Transfer(address(0), _msgSender(), _tTotal);
+    constructor(address layerZeroEndpoint) OFTV2("EASY", "EASY", 6, layerZeroEndpoint) {
+        isFeeExempt[address(this)] = true;
+        isFeeExempt[_msgSender()] = true;
+        _addRewardExemption(address(this));
+        _mint(_msgSender(), MAX_SUPPLY);
     }
 
-    function name() public view returns (string memory) {
-        return _name;
+    function decimals() public pure override returns (uint8) {
+        return 6;
     }
 
-    function symbol() public view returns (string memory) {
-        return _symbol;
+    function pendingRewardsOf(address account) public view returns (uint256) {
+        if (isRewardExempt[account]) {
+            return pendingRewards[account];
+        }
+        uint256 accumulated = (balanceOf(account) * rewardPerTokenStored) / ACC_REWARD_PRECISION;
+        return pendingRewards[account] + (accumulated - rewardDebt[account]);
     }
 
-    function decimals() public view returns (uint8) {
-        return _decimals;
+    function claimRewards(address to) external nonReentrant returns (uint256 amount) {
+        address account = _msgSender();
+        _updateAccountRewards(account);
+        amount = pendingRewards[account];
+        require(amount > 0, "EASY: no rewards to claim");
+
+        pendingRewards[account] = 0;
+        _refreshRewardDebt(account);
+
+        require(balanceOf(address(this)) >= amount, "EASY: insufficient reward pool");
+        super._transfer(address(this), to, amount);
+        emit RewardsClaimed(account, to, amount);
     }
 
-    function totalSupply() public view override returns (uint256) {
-        return _tTotal;
+    function setFeeExemption(address account, bool exempt) external onlyOwner {
+        isFeeExempt[account] = exempt;
+        emit FeeExemptionUpdated(account, exempt);
     }
 
-    function balanceOf(address account) public view override returns (uint256) {
-        if (_isExcluded[account]) return _tOwned[account];
-        return tokenFromReflection(_rOwned[account]);
-    }
-
-    function transfer(address recipient, uint256 amount) public override returns (bool) {
-        _transfer(_msgSender(), recipient, amount);
-        return true;
-    }
-
-    function allowance(address owner, address spender) public view override returns (uint256) {
-        return _allowances[owner][spender];
-    }
-
-    function approve(address spender, uint256 amount) public override returns (bool) {
-        _approve(_msgSender(), spender, amount);
-        return true;
-    }
-
-    function transferFrom(address sender, address recipient, uint256 amount) public override returns (bool) {
-        _transfer(sender, recipient, amount);
-        _approve(sender, _msgSender(), _allowances[sender][_msgSender()].sub(amount, "ERC20: transfer amount exceeds allowance"));
-        return true;
-    }
-
-    function increaseAllowance(address spender, uint256 addedValue) public virtual returns (bool) {
-        _approve(_msgSender(), spender, _allowances[_msgSender()][spender].add(addedValue));
-        return true;
-    }
-
-    function decreaseAllowance(address spender, uint256 subtractedValue) public virtual returns (bool) {
-        _approve(_msgSender(), spender, _allowances[_msgSender()][spender].sub(subtractedValue, "ERC20: decreased allowance below zero"));
-        return true;
-    }
-
-    function isExcluded(address account) public view returns (bool) {
-        return _isExcluded[account];
-    }
-
-    function totalFees() public view returns (uint256) {
-        return _tFeeTotal;
-    }
-
-    function reflect(uint256 tAmount) public {
-        address sender = _msgSender();
-        require(!_isExcluded[sender], "Excluded addresses cannot call this function");
-        (uint256 rAmount,,,,) = _getValues(tAmount);
-        _rOwned[sender] = _rOwned[sender].sub(rAmount);
-        _rTotal = _rTotal.sub(rAmount);
-        _tFeeTotal = _tFeeTotal.add(tAmount);
-    }
-
-    function reflectionFromToken(uint256 tAmount, bool deductTransferFee) public view returns(uint256) {
-        require(tAmount <= _tTotal, "Amount must be less than supply");
-        if (!deductTransferFee) {
-            (uint256 rAmount,,,,) = _getValues(tAmount);
-            return rAmount;
+    function setRewardExemption(address account, bool exempt) external onlyOwner {
+        if (exempt) {
+            _addRewardExemption(account);
         } else {
-            (,uint256 rTransferAmount,,,) = _getValues(tAmount);
-            return rTransferAmount;
+            _removeRewardExemption(account);
+        }
+
+        _updateAccountRewards(account);
+        isRewardExempt[account] = exempt;
+        _refreshRewardDebt(account);
+        emit RewardExemptionUpdated(account, exempt);
+    }
+
+    function _transfer(address from, address to, uint256 amount) internal override {
+        require(from != address(0), "EASY: transfer from the zero address");
+        require(to != address(0), "EASY: transfer to the zero address");
+
+        if (isFeeExempt[from] || isFeeExempt[to] || amount == 0) {
+            super._transfer(from, to, amount);
+            return;
+        }
+
+        uint256 feeAmount = (amount * TRANSFER_FEE_BPS) / BPS_DENOMINATOR;
+        uint256 amountAfterFee = amount - feeAmount;
+
+        super._transfer(from, to, amountAfterFee);
+        if (feeAmount > 0) {
+            super._transfer(from, address(this), feeAmount);
+            _distributeFee(feeAmount);
         }
     }
 
-    function tokenFromReflection(uint256 rAmount) public view returns(uint256) {
-        require(rAmount <= _rTotal, "Amount must be less than total reflections");
-        uint256 currentRate =  _getRate();
-        return rAmount.div(currentRate);
+    function _mint(address account, uint256 amount) internal override {
+        require(totalSupply() + amount <= MAX_SUPPLY, "EASY: cap exceeded");
+        super._mint(account, amount);
     }
 
-    function excludeAccount(address account) external onlyOwner() {
-        require(!_isExcluded[account], "Account is already excluded");
-        if(_rOwned[account] > 0) {
-            _tOwned[account] = tokenFromReflection(_rOwned[account]);
+    function _beforeTokenTransfer(address from, address to, uint256 amount) internal override {
+        super._beforeTokenTransfer(from, to, amount);
+        _updateAccountRewards(from);
+        _updateAccountRewards(to);
+    }
+
+    function _afterTokenTransfer(address from, address to, uint256 amount) internal override {
+        super._afterTokenTransfer(from, to, amount);
+        _refreshRewardDebt(from);
+        _refreshRewardDebt(to);
+    }
+
+    function _distributeFee(uint256 feeAmount) internal {
+        uint256 circulating = _rewardSupply();
+        require(circulating > 0, "EASY: no circulating supply for rewards");
+        rewardPerTokenStored += (feeAmount * ACC_REWARD_PRECISION) / circulating;
+        totalFeesIndexed += feeAmount;
+        emit FeesIndexed(feeAmount, rewardPerTokenStored);
+    }
+
+    function _rewardSupply() internal view returns (uint256) {
+        uint256 supply = totalSupply();
+        uint256 length = rewardExemptList.length;
+        for (uint256 i = 0; i < length; i++) {
+            supply -= balanceOf(rewardExemptList[i]);
         }
-        _isExcluded[account] = true;
-        _excluded.push(account);
+        return supply;
     }
 
-    function includeAccount(address account) external onlyOwner() {
-        require(_isExcluded[account], "Account is already excluded");
-        for (uint256 i = 0; i < _excluded.length; i++) {
-            if (_excluded[i] == account) {
-                _excluded[i] = _excluded[_excluded.length - 1];
-                _tOwned[account] = 0;
-                _isExcluded[account] = false;
-                _excluded.pop();
+    function _updateAccountRewards(address account) internal {
+        if (account == address(0) || isRewardExempt[account]) {
+            return;
+        }
+        uint256 accumulated = (balanceOf(account) * rewardPerTokenStored) / ACC_REWARD_PRECISION;
+        uint256 owed = accumulated - rewardDebt[account];
+        if (owed > 0) {
+            pendingRewards[account] += owed;
+        }
+    }
+
+    function _refreshRewardDebt(address account) internal {
+        if (account == address(0) || isRewardExempt[account]) {
+            rewardDebt[account] = 0;
+        } else {
+            rewardDebt[account] = (balanceOf(account) * rewardPerTokenStored) / ACC_REWARD_PRECISION;
+        }
+    }
+
+    function _addRewardExemption(address account) internal {
+        if (!isRewardExempt[account]) {
+            rewardExemptList.push(account);
+        }
+        isRewardExempt[account] = true;
+    }
+
+    function _removeRewardExemption(address account) internal {
+        if (!isRewardExempt[account]) {
+            return;
+        }
+        uint256 length = rewardExemptList.length;
+        for (uint256 i = 0; i < length; i++) {
+            if (rewardExemptList[i] == account) {
+                rewardExemptList[i] = rewardExemptList[length - 1];
+                rewardExemptList.pop();
                 break;
             }
         }
-    }
-
-    function _approve(address owner, address spender, uint256 amount) private {
-        require(owner != address(0), "ERC20: approve from the zero address");
-        require(spender != address(0), "ERC20: approve to the zero address");
-
-        _allowances[owner][spender] = amount;
-        emit Approval(owner, spender, amount);
-    }
-
-    function _transfer(address sender, address recipient, uint256 amount) private {
-        require(sender != address(0), "ERC20: transfer from the zero address");
-        require(recipient != address(0), "ERC20: transfer to the zero address");
-        require(amount > 0, "Transfer amount must be greater than zero");
-        if (_isExcluded[sender] && !_isExcluded[recipient]) {
-            _transferFromExcluded(sender, recipient, amount);
-        } else if (!_isExcluded[sender] && _isExcluded[recipient]) {
-            _transferToExcluded(sender, recipient, amount);
-        } else if (!_isExcluded[sender] && !_isExcluded[recipient]) {
-            _transferStandard(sender, recipient, amount);
-        } else if (_isExcluded[sender] && _isExcluded[recipient]) {
-            _transferBothExcluded(sender, recipient, amount);
-        } else {
-            _transferStandard(sender, recipient, amount);
-        }
-    }
-
-    function _transferStandard(address sender, address recipient, uint256 tAmount) private {
-        (uint256 rAmount, uint256 rTransferAmount, uint256 rFee, uint256 tTransferAmount, uint256 tFee) = _getValues(tAmount);
-        _rOwned[sender] = _rOwned[sender].sub(rAmount);
-        _rOwned[recipient] = _rOwned[recipient].add(rTransferAmount);       
-        _reflectFee(rFee, tFee);
-        emit Transfer(sender, recipient, tTransferAmount);
-    }
-
-    function _transferToExcluded(address sender, address recipient, uint256 tAmount) private {
-        (uint256 rAmount, uint256 rTransferAmount, uint256 rFee, uint256 tTransferAmount, uint256 tFee) = _getValues(tAmount);
-        _rOwned[sender] = _rOwned[sender].sub(rAmount);
-        _tOwned[recipient] = _tOwned[recipient].add(tTransferAmount);
-        _rOwned[recipient] = _rOwned[recipient].add(rTransferAmount);           
-        _reflectFee(rFee, tFee);
-        emit Transfer(sender, recipient, tTransferAmount);
-    }
-
-    function _transferFromExcluded(address sender, address recipient, uint256 tAmount) private {
-        (uint256 rAmount, uint256 rTransferAmount, uint256 rFee, uint256 tTransferAmount, uint256 tFee) = _getValues(tAmount);
-        _tOwned[sender] = _tOwned[sender].sub(tAmount);
-        _rOwned[sender] = _rOwned[sender].sub(rAmount);
-        _rOwned[recipient] = _rOwned[recipient].add(rTransferAmount);   
-        _reflectFee(rFee, tFee);
-        emit Transfer(sender, recipient, tTransferAmount);
-    }
-
-    function _transferBothExcluded(address sender, address recipient, uint256 tAmount) private {
-        (uint256 rAmount, uint256 rTransferAmount, uint256 rFee, uint256 tTransferAmount, uint256 tFee) = _getValues(tAmount);
-        _tOwned[sender] = _tOwned[sender].sub(tAmount);
-        _rOwned[sender] = _rOwned[sender].sub(rAmount);
-        _tOwned[recipient] = _tOwned[recipient].add(tTransferAmount);
-        _rOwned[recipient] = _rOwned[recipient].add(rTransferAmount);        
-        _reflectFee(rFee, tFee);
-        emit Transfer(sender, recipient, tTransferAmount);
-    }
-
-    function _reflectFee(uint256 rFee, uint256 tFee) private {
-        _rTotal = _rTotal.sub(rFee);
-        _tFeeTotal = _tFeeTotal.add(tFee);
-    }
-
-    function _getValues(uint256 tAmount) private view returns (uint256, uint256, uint256, uint256, uint256) {
-        (uint256 tTransferAmount, uint256 tFee) = _getTValues(tAmount);
-        uint256 currentRate =  _getRate();
-        (uint256 rAmount, uint256 rTransferAmount, uint256 rFee) = _getRValues(tAmount, tFee, currentRate);
-        return (rAmount, rTransferAmount, rFee, tTransferAmount, tFee);
-    }
-
-    function _getTValues(uint256 tAmount) private pure returns (uint256, uint256) {
-        uint256 tFee = tAmount.div(100);
-        uint256 tTransferAmount = tAmount.sub(tFee);
-        return (tTransferAmount, tFee);
-    }
-
-    function _getRValues(uint256 tAmount, uint256 tFee, uint256 currentRate) private pure returns (uint256, uint256, uint256) {
-        uint256 rAmount = tAmount.mul(currentRate);
-        uint256 rFee = tFee.mul(currentRate);
-        uint256 rTransferAmount = rAmount.sub(rFee);
-        return (rAmount, rTransferAmount, rFee);
-    }
-
-    function _getRate() private view returns(uint256) {
-        (uint256 rSupply, uint256 tSupply) = _getCurrentSupply();
-        return rSupply.div(tSupply);
-    }
-
-    function _getCurrentSupply() private view returns(uint256, uint256) {
-        uint256 rSupply = _rTotal;
-        uint256 tSupply = _tTotal;      
-        for (uint256 i = 0; i < _excluded.length; i++) {
-            if (_rOwned[_excluded[i]] > rSupply || _tOwned[_excluded[i]] > tSupply) return (_rTotal, _tTotal);
-            rSupply = rSupply.sub(_rOwned[_excluded[i]]);
-            tSupply = tSupply.sub(_tOwned[_excluded[i]]);
-        }
-        if (rSupply < _rTotal.div(_tTotal)) return (_rTotal, _tTotal);
-        return (rSupply, tSupply);
+        isRewardExempt[account] = false;
     }
 }
